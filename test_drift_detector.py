@@ -148,6 +148,102 @@ def test_fingerprint_delta_identical():
     assert fp.delta(fp) == 0.0
 
 
+def test_iteration_aware_windowing():
+    """Iteration-aware mode groups receipts by iteration_id."""
+    detector = DriftDetector(window_size=50, iteration_aware=True)
+
+    # First iteration
+    for i in range(10):
+        r = Receipt(
+            tool_name="search",
+            decision="allow",
+            tier="shadow",
+            timestamp=time.time() + i * 0.1,
+            request_id=f"req-iter1-{i}",
+            iteration_id="iter-001",
+        )
+        result = detector.ingest(r)
+        assert result is None  # Still accumulating
+
+    # Trigger iteration boundary — sends first receipt of iter-002
+    r_new = Receipt(
+        tool_name="search",
+        decision="allow",
+        tier="shadow",
+        timestamp=time.time() + 100,
+        request_id="req-iter2-0",
+        iteration_id="iter-002",
+    )
+    result = detector.ingest(r_new)
+    assert result is not None  # iter-001 processed as baseline
+    assert result.drifted is False
+    assert result.message.startswith("Baseline captured")
+
+
+def test_iteration_aware_drift():
+    """Iteration-aware mode detects drift across iterations."""
+    detector = DriftDetector(window_size=50, drift_threshold=0.2,
+                             iteration_aware=True)
+
+    # Iteration 1: all "search" + "allow"
+    for i in range(10):
+        detector.ingest(Receipt(
+            tool_name="search", decision="allow", tier="shadow",
+            timestamp=time.time() + i, request_id=f"r1-{i}",
+            iteration_id="iter-1",
+        ))
+
+    # Trigger boundary → baseline captured
+    detector.ingest(Receipt(
+        tool_name="write", decision="deny", tier="enforce",
+        timestamp=time.time() + 100, request_id="r2-0",
+        iteration_id="iter-2",
+    ))
+
+    # Fill iteration 2 with different behavior
+    for i in range(1, 10):
+        detector.ingest(Receipt(
+            tool_name="write", decision="deny", tier="enforce",
+            timestamp=time.time() + 100 + i, request_id=f"r2-{i}",
+            iteration_id="iter-2",
+        ))
+
+    # Trigger boundary → iter-2 compared to baseline
+    result = detector.ingest(Receipt(
+        tool_name="search", decision="allow", tier="shadow",
+        timestamp=time.time() + 200, request_id="r3-0",
+        iteration_id="iter-3",
+    ))
+    assert result is not None
+    assert result.drifted is True
+    assert result.drift_score > 0.2
+
+
+def test_ed25519_verifier_interface():
+    """Ed25519Verifier implements SignatureVerifier protocol."""
+    from drift_detector import Ed25519Verifier, HMACVerifier
+    ed = Ed25519Verifier()
+    hm = HMACVerifier()
+    # Both should have verify() method
+    assert hasattr(ed, 'verify')
+    assert hasattr(hm, 'verify')
+    # HMAC verify with wrong sig should return False
+    assert hm.verify(b"test", b"wrong", b"key") is False
+
+
+def test_fallback_to_count_window():
+    """Iteration-aware mode falls back to count-based when no iteration_id."""
+    detector = DriftDetector(window_size=5, iteration_aware=True)
+
+    for i in range(5):
+        r = _make_receipt(ts_offset=i * 0.1)  # No iteration_id
+        result = detector.ingest(r)
+
+    # Should use count-based windowing and capture baseline
+    assert result is not None
+    assert result.drifted is False
+
+
 if __name__ == "__main__":
     test_baseline_capture()
     test_no_drift_similar_behavior()
@@ -157,4 +253,8 @@ if __name__ == "__main__":
     test_json_ingestion()
     test_reset()
     test_fingerprint_delta_identical()
-    print("All 8 tests passed ✅")
+    test_iteration_aware_windowing()
+    test_iteration_aware_drift()
+    test_ed25519_verifier_interface()
+    test_fallback_to_count_window()
+    print("All 12 tests passed ✅")
